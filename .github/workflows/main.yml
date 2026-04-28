@@ -1,0 +1,103 @@
+name: RDP Admin + Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate secrets
+        shell: powershell
+        run: |
+          if ([string]::IsNullOrWhiteSpace("${{ secrets.TAILSCALE_AUTH_KEY }}")) {
+            Write-Error "Missing TAILSCALE_AUTH_KEY"
+            exit 1
+          }
+          if ([string]::IsNullOrWhiteSpace("${{ secrets.RDP_PASSWORD }}")) {
+            Write-Error "Missing RDP_PASSWORD"
+            exit 1
+          }
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $url -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
+
+      - name: Connect Tailscale
+        shell: powershell
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --hostname="gh-admin-$env:GITHUB_RUN_ID"
+
+          $ip = $null
+          for ($i=0; $i -lt 12; $i++) {
+            Start-Sleep 5
+            $ip = (& $ts ip -4 | Select-Object -First 1)
+            if ($ip) { break }
+          }
+
+          if (-not $ip) {
+            Write-Error "No Tailscale IP"
+            exit 1
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Create ADMIN user
+        shell: powershell
+        run: |
+          $user = "adminrdp"
+          $pass = "${{ secrets.RDP_PASSWORD }}"
+          $secure = ConvertTo-SecureString $pass -AsPlainText -Force
+
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $user -Password $secure
+          } else {
+            New-LocalUser -Name $user -Password $secure -AccountNeverExpires -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+
+          "RDP_USER=$user" >> $env:GITHUB_ENV
+          Write-Host "::add-mask::$pass"
+
+      - name: Enable RDP
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Restart-Service TermService -Force
+
+      - name: Allow RDP (Tailscale)
+        shell: powershell
+        run: |
+          New-NetFirewallRule -DisplayName "RDP Tailscale" `
+            -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 3389
+
+      - name: Show info
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "======= RDP LISTO ======="
+          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "Usuario: $env:RDP_USER"
+          Write-Host "Password: (el del secret)"
+          Write-Host "========================"
+          Write-Host ""
+
+      - name: Keep alive
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "Activo..."
+            Start-Sleep -Seconds 300
+          }
